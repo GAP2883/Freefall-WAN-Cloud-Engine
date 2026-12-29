@@ -2,15 +2,18 @@
 
 A mobile-first control plane for running the real WAN 2.2 TI2V-5B generation pipeline in a user-authorized Google Colab runtime, with Google Drive as media storage.
 
-## Stage 1 status
+## Current status
 
-This repository starts with the backend foundation. It does not yet start Colab runtimes or generate videos. The existing tested notebook remains the generation reference and will be integrated in a later stage without replacing its working pipeline.
+- **Stage 1 API:** implemented and running locally on the phone (FastAPI, SQLite, separate owner/worker authentication).
+- **Stage 2 Colab worker:** worker notebook created in Google Drive at `Colab Notebooks/Freefall_WAN_Cloud_Worker.ipynb`.
+- **Real video generation:** the original WAN test notebook has successfully generated a T4 test clip. The new worker notebook has been saved and verified, but has not yet been run against the live phone API.
+- **Dashboard:** not implemented yet.
 
-### Planned architecture
+## Architecture
 
-- **Dashboard:** mobile-first browser UI for scripts, scene review, jobs, logs and video library.
+- **Dashboard:** planned mobile-first browser UI for scripts, scene review, jobs, logs and video library.
 - **API:** FastAPI control plane with authenticated job records and worker endpoints.
-- **Colab worker:** user-started notebook that registers, claims jobs, runs the existing WAN pipeline and reports real progress.
+- **Colab worker:** user-started notebook polls the API, claims jobs, runs the tested WAN pipeline, and reports actual progress and output metadata.
 - **Storage:** Google Drive for reference images and MP4 outputs; API stores job metadata.
 - **Termux helper:** optional secure status/notification integration using allowlisted actions only. No unrestricted remote shell.
 
@@ -23,14 +26,20 @@ Implemented:
 - SQLite persistence
 - job lifecycle states and actual step-based progress fields
 
-Not implemented yet:
-- Colab notebook integration or automatic runtime startup
-- WAN inference in the backend
-- Drive OAuth or file upload
-- dashboard frontend
-- scene/script planning
+## Stage 2: Colab worker
 
-## Run locally
+The worker notebook uses the existing tested model pipeline:
+- Model: `Wan-AI/Wan2.2-TI2V-5B-Diffusers`
+- Diffusers: `0.36.0`
+- T4 profile: experimental 832×480, 49 frames, 30 steps
+- Larger profile: 1280×704, 121 frames, 50 steps when GPU VRAM is at least 21 GB
+- Saves verified MP4 files to `MyDrive/Freefall/videos`
+- Reports real inference-step progress to the API
+- Uses Colab Secrets named `FREEFALL_API_URL` and `FREEFALL_WORKER_KEY`; no credentials are embedded in the notebook
+
+**Network requirement:** Colab cannot access the phone's `127.0.0.1`. Before running the worker, expose the phone API through a secured public HTTPS tunnel or reverse proxy. Do not expose the owner API key. The worker only needs the worker key. The notebook has not yet been end-to-end tested against a reachable public API.
+
+## Run the API locally
 
 Python 3.10+ recommended.
 
@@ -62,4 +71,4 @@ Authentication uses `X-API-Key` for owner routes and `X-Worker-Key` for worker r
 
 ## WAN baseline
 
-The current test notebook uses `Wan-AI/Wan2.2-TI2V-5B-Diffusers`, Diffusers 0.36.0, and a low-memory experimental profile on a Tesla T4 (832×480, 49 frames, 30 steps). This is a short test profile, not a promise of production throughput or output quality. The notebook reports real inference steps; future worker integration must preserve this pipeline and its validation checks.
+The original test notebook has completed a real T4 run using 832×480, 49 frames and 30 steps. This is a short experimental profile, not a promise of production throughput or output quality. The worker notebook preserves its model, prompt-encoding, inference, VAE decode, blank-output validation and MP4 export stages.
