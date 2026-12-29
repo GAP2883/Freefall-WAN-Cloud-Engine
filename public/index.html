@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#10131b">
+<title>Freefall WAN Studio</title>
+<style>
+:root{color-scheme:dark;--bg:#0b0e14;--panel:#141a24;--line:#293344;--muted:#9aa8bb;--text:#eef3fb;--accent:#8b9cff;--green:#45d6a0;--red:#ff737e}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top,#182238 0,#0b0e14 55%);color:var(--text);font:15px system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:900px;margin:auto;padding:24px 16px 60px}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:22px}
+h1{font-size:25px;margin:0;letter-spacing:-.6px}.sub{color:var(--muted);margin:5px 0 0;font-size:13px}
+.pill{border:1px solid var(--line);border-radius:30px;padding:7px 11px;color:var(--muted);font-size:12px}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:6px}
+.card{background:linear-gradient(145deg,#171f2c,#111720);border:1px solid var(--line);border-radius:17px;padding:18px;margin:14px 0;box-shadow:0 12px 35px #0003}
+h2{font-size:16px;margin:0 0 15px}label{display:block;font-size:13px;color:#c7d1df;margin:13px 0 7px}
+input,textarea,select{width:100%;border:1px solid #344155;border-radius:10px;background:#0c121c;color:var(--text);padding:12px;font:inherit;outline:none}
+textarea{min-height:112px;resize:vertical}input:focus,textarea:focus,select:focus{border-color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}
+button{border:0;border-radius:11px;padding:12px 17px;font-weight:700;font-size:14px;cursor:pointer;background:var(--accent);color:#0a1020}
+button.secondary{background:#263246;color:var(--text)}button:disabled{opacity:.55;cursor:wait}
+.note,.muted{color:var(--muted);font-size:12px;line-height:1.5}.status{font-size:13px;color:var(--muted);min-height:20px}.job{border-top:1px solid var(--line);padding:14px 0}.job:first-child{border-top:0}.jobhead{display:flex;justify-content:space-between;gap:10px;align-items:center}.state{font-size:11px;border-radius:20px;padding:5px 9px;background:#263246;color:#dce5f4}.state.completed{color:#7ef0bf;background:#12372d}.state.failed,.state.cancelled{color:#ff9aa2;background:#3b2028}
+progress{width:100%;height:8px;margin:10px 0;accent-color:var(--accent)}a{color:#aebcff;overflow-wrap:anywhere}.hidden{display:none}.error{color:var(--red)}.smallbtn{padding:7px 10px;font-size:12px}
+@media(max-width:600px){main{padding:18px 12px 40px}.grid{grid-template-columns:1fr 1fr}.top{align-items:flex-start}.card{padding:15px}h1{font-size:22px}}
+</style>
+</head>
+<body><main>
+<header class="top"><div><h1>✦ Freefall WAN Studio</h1><p class="sub">WAN 2.2 · Phone API · Colab GPU worker</p></div><span class="pill" id="connection"><span class="dot"></span>Checking API…</span></header>
+<section class="card">
+<h2>Generate a video</h2>
+<label for="prompt">Your video prompt</label><textarea id="prompt" maxlength="12000" placeholder="Describe the scene, subject, camera movement, lighting and visual style…" required></textarea>
+<label for="negative">Negative prompt (optional)</label><textarea id="negative" maxlength="4000" style="min-height:66px" placeholder="blurry, distorted, low quality…"></textarea>
+<div class="grid">
+<div><label for="frames">Frames</label><select id="frames"><option value="49" selected>49 · T4 profile</option><option value="81">81</option><option value="121">121</option></select></div>
+<div><label for="steps">Inference steps</label><select id="steps"><option value="30" selected>30 · T4 profile</option><option value="40">40</option><option value="50">50</option></select></div>
+<div><label for="seed">Seed</label><input id="seed" type="number" min="0" max="4294967295" value="42"></div>
+</div>
+<p class="note">The current tested T4 profile is 832×480, 49 frames and 30 steps. Higher settings may exceed available GPU memory. A running Colab worker is required to process jobs.</p>
+<div class="actions"><button id="generate">Generate video</button><span class="status" id="formstatus" role="status"></span></div>
+</section>
+<section class="card">
+<div class="jobhead"><h2 style="margin:0">Recent jobs</h2><button class="secondary smallbtn" id="refresh">Refresh</button></div>
+<div id="jobs" class="muted" style="padding-top:14px">Loading jobs…</div>
+</section>
+<section class="card">
+<h2>Dashboard access</h2>
+<label for="apikey">Owner API key</label><input id="apikey" type="password" autocomplete="off" placeholder="Paste your API_KEY from the Termux .env file">
+<div class="actions"><button class="secondary" id="savekey">Save key in this browser session</button><button class="secondary" id="forgetkey">Clear key</button></div>
+<p class="note">Your owner key is kept only in this browser tab's session storage and sent to the API as an authorization header. Never share it or put it in a public link. The Colab worker uses a separate worker key.</p>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);let apiKey=sessionStorage.getItem('freefall_owner_key')||'';
+$('apikey').value=apiKey;
+function headers(){return {'Content-Type':'application/json','X-API-Key':apiKey}}
+function setStatus(message,error=false){$('formstatus').textContent=message;$('formstatus').className='status'+(error?' error':'')}
+async function request(path,options={}){const r=await fetch(path,{...options,headers:{...headers(),...(options.headers||{})}});let data={};try{data=await r.json()}catch{}if(!r.ok)throw new Error(data.detail||('HTTP '+r.status));return data}
+async function health(){try{const r=await fetch('/api/health');const d=await r.json();if(!r.ok||d.status!=='online')throw Error('API unavailable');$('connection').innerHTML='<span class="dot"></span>API online'}catch{$('connection').textContent='API unavailable'}}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function renderJobs(items){if(!items.length){$('jobs').textContent='No jobs yet. Enter a prompt above to create your first job.';return}
+$('jobs').innerHTML=items.map(j=>{const total=Number(j.progress_total||j.steps||30),step=Number(j.progress_step||0),pct=total?Math.min(100,Math.round(step/total*100)):0;const output=j.output_url?'<p><a href="'+esc(j.output_url)+'" target="_blank" rel="noopener">Open generated video</a></p>':'';return '<article class="job"><div class="jobhead"><strong>'+esc(j.prompt||'Untitled job').slice(0,110)+'</strong><span class="state '+esc(j.status)+'">'+esc(j.status)+'</span></div><p class="muted">Phase: '+esc(j.phase||'waiting')+' · '+esc(j.created_at||'')+'</p>'+(['running','claimed'].includes(j.status)?'<progress max="'+total+'" value="'+step+'"></progress><p class="muted">'+step+' / '+total+' steps</p>':'')+output+(j.output_path?'<p class="muted">Output: '+esc(j.output_path)+'</p>':'')+(j.error?'<p class="error">'+esc(j.error)+'</p>':'')+'</article>'}).join('')}
+async function loadJobs(){if(!apiKey){$('jobs').textContent='Enter your owner API key below to view your jobs.';return}try{const d=await request('/api/jobs?limit=30');renderJobs(d.jobs||[])}catch(e){$('jobs').innerHTML='<span class="error">'+esc(e.message)+'</span>'}}
+$('savekey').onclick=async()=>{apiKey=$('apikey').value.trim();if(!apiKey){setStatus('Paste your owner API key first.',true);return}sessionStorage.setItem('freefall_owner_key',apiKey);setStatus('Key saved for this browser session.');await loadJobs()};
+$('forgetkey').onclick=()=>{apiKey='';sessionStorage.removeItem('freefall_owner_key');$('apikey').value='';$('jobs').textContent='Owner key cleared.';setStatus('Key cleared.')};
+$('generate').onclick=async()=>{const prompt=$('prompt').value.trim();if(!prompt){setStatus('Enter a prompt first.',true);return}if(!apiKey){setStatus('Enter and save your owner API key below.',true);$('apikey').focus();return}const b=$('generate');b.disabled=true;setStatus('Submitting job…');try{const job=await request('/api/jobs',{method:'POST',body:JSON.stringify({prompt,negative_prompt:$('negative').value.trim(),seed:Number($('seed').value||42),frames:Number($('frames').value),steps:Number($('steps').value)})});setStatus('Job queued: '+job.id);await loadJobs()}catch(e){setStatus(e.message,true)}finally{b.disabled=false}};
+$('refresh').onclick=loadJobs;health();loadJobs();setInterval(()=>{health();loadJobs()},6000);
+</script></body></html>
