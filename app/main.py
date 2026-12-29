@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 VERSION = "0.2.0"
@@ -355,3 +356,9 @@ def fail_job(
             (payload.error, now_iso(), job_id),
         )
     return {"job_id": job_id, "status": "failed"}
+
+
+# Serve the mobile-first dashboard after API routes so /api/* remains routed to FastAPI.
+DASHBOARD_DIR = Path(__file__).resolve().parent.parent / "public"
+if DASHBOARD_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=str(DASHBOARD_DIR), html=True), name="dashboard")
