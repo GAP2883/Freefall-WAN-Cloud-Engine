@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import secrets
 import sqlite3
@@ -13,10 +12,14 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DATABASE_PATH = os.getenv("DATABASE_PATH", "./data/freefall.db")
 API_KEY = os.getenv("API_KEY", "")
 WORKER_KEY = os.getenv("WORKER_KEY", "")
+
+ACTIVE_STATUSES = {"claimed", "running"}
+CANCELLABLE_STATUSES = ACTIVE_STATUSES
+
 
 app = FastAPI(
     title="Freefall WAN Cloud Engine API",
@@ -48,6 +51,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,
                 status TEXT NOT NULL,
+                phase TEXT NOT NULL DEFAULT '',
                 prompt TEXT NOT NULL,
                 negative_prompt TEXT NOT NULL DEFAULT '',
                 image_path TEXT,
@@ -64,6 +68,22 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             )
         """)
+
+        # Upgrade databases created by v0.1.0 without discarding existing jobs.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "phase" not in columns:
+            conn.execute("ALTER TABLE jobs ADD COLUMN phase TEXT NOT NULL DEFAULT ''")
+            # Preserve the old phase-like status for inspection while restoring
+            # a valid lifecycle status for jobs affected by the v0.1.0 bug.
+            conn.execute("""
+                UPDATE jobs
+                SET phase=status, status='running'
+                WHERE status NOT IN (
+                    'queued','claimed','running','completed','failed',
+                    'cancel_requested','cancelled'
+                )
+            """)
+
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_jobs_status_created
             ON jobs(status, created_at)
@@ -114,7 +134,7 @@ class WorkerRegister(BaseModel):
 class ProgressUpdate(BaseModel):
     step: int = Field(ge=0)
     total: int = Field(ge=1)
-    phase: str = Field(default="generating", max_length=80)
+    phase: str = Field(default="generating", min_length=1, max_length=80)
 
 
 class JobComplete(BaseModel):
@@ -132,7 +152,12 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"status": "online", "service": "freefall-wan-cloud-engine", "version": VERSION, "time": now_iso()}
+    return {
+        "status": "online",
+        "service": "freefall-wan-cloud-engine",
+        "version": VERSION,
+        "time": now_iso(),
+    }
 
 
 @app.post("/api/jobs", dependencies=[Depends(require_owner)])
@@ -142,9 +167,9 @@ def create_job(payload: JobCreate) -> dict[str, Any]:
     with db() as conn:
         conn.execute(
             """INSERT INTO jobs
-               (id,status,prompt,negative_prompt,image_path,seed,frames,steps,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
-            (job_id, "queued", payload.prompt, payload.negative_prompt, payload.image_path,
+               (id,status,phase,prompt,negative_prompt,image_path,seed,frames,steps,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (job_id, "queued", "", payload.prompt, payload.negative_prompt, payload.image_path,
              payload.seed, payload.frames, payload.steps, stamp, stamp),
         )
         row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -175,9 +200,15 @@ def cancel_job(job_id: str) -> dict[str, Any]:
         if row is None:
             raise HTTPException(status_code=404, detail="Job not found")
         if row["status"] == "queued":
-            conn.execute("UPDATE jobs SET status='cancelled',updated_at=? WHERE id=?", (now_iso(), job_id))
-        elif row["status"] in {"claimed", "preparing", "loading_model", "encoding_prompt", "generating", "decoding", "uploading"}:
-            conn.execute("UPDATE jobs SET status='cancel_requested',updated_at=? WHERE id=?", (now_iso(), job_id))
+            conn.execute(
+                "UPDATE jobs SET status='cancelled',updated_at=? WHERE id=?",
+                (now_iso(), job_id),
+            )
+        elif row["status"] in CANCELLABLE_STATUSES:
+            conn.execute(
+                "UPDATE jobs SET status='cancel_requested',updated_at=? WHERE id=?",
+                (now_iso(), job_id),
+            )
         else:
             raise HTTPException(status_code=409, detail=f"Cannot cancel job in state {row['status']}")
         updated = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -208,11 +239,14 @@ def claim_job(payload: WorkerRegister) -> dict[str, Any]:
                ON CONFLICT(worker_id) DO UPDATE SET status='online',last_seen=excluded.last_seen""",
             (payload.worker_id, payload.runtime, payload.gpu, payload.vram_gb, "online", stamp),
         )
-        row = conn.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1").fetchone()
+        row = conn.execute(
+            "SELECT * FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1"
+        ).fetchone()
         if row is None:
             return {"job": None}
         changed = conn.execute(
-            "UPDATE jobs SET status='claimed',worker_id=?,updated_at=? WHERE id=? AND status='queued'",
+            """UPDATE jobs SET status='claimed',phase='claiming',worker_id=?,updated_at=?
+               WHERE id=? AND status='queued'""",
             (payload.worker_id, stamp, row["id"]),
         ).rowcount
         if not changed:
@@ -222,7 +256,11 @@ def claim_job(payload: WorkerRegister) -> dict[str, Any]:
 
 
 @app.post("/api/worker/jobs/{job_id}/progress", dependencies=[Depends(require_worker)])
-def report_progress(job_id: str, payload: ProgressUpdate, x_worker_id: str = Header(alias="X-Worker-ID")) -> dict[str, Any]:
+def report_progress(
+    job_id: str,
+    payload: ProgressUpdate,
+    x_worker_id: str = Header(alias="X-Worker-ID"),
+) -> dict[str, Any]:
     if payload.step > payload.total:
         raise HTTPException(status_code=422, detail="step cannot exceed total")
     with db() as conn:
@@ -232,17 +270,37 @@ def report_progress(job_id: str, payload: ProgressUpdate, x_worker_id: str = Hea
         if row["worker_id"] != x_worker_id:
             raise HTTPException(status_code=403, detail="Job is assigned to another worker")
         if row["status"] == "cancel_requested":
-            conn.execute("UPDATE jobs SET status='cancelled',updated_at=? WHERE id=?", (now_iso(), job_id))
+            conn.execute(
+                "UPDATE jobs SET status='cancelled',updated_at=? WHERE id=?",
+                (now_iso(), job_id),
+            )
             return {"job_id": job_id, "status": "cancelled", "cancel_requested": True}
+        if row["status"] not in ACTIVE_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot report progress for job in state {row['status']}",
+            )
+        stamp = now_iso()
         conn.execute(
-            "UPDATE jobs SET status=?,progress_step=?,progress_total=?,updated_at=? WHERE id=?",
-            (payload.phase, payload.step, payload.total, now_iso(), job_id),
+            """UPDATE jobs SET status='running',phase=?,progress_step=?,
+               progress_total=?,updated_at=? WHERE id=?""",
+            (payload.phase, payload.step, payload.total, stamp, job_id),
         )
-    return {"job_id": job_id, "status": payload.phase, "step": payload.step, "total": payload.total}
+    return {
+        "job_id": job_id,
+        "status": "running",
+        "phase": payload.phase,
+        "step": payload.step,
+        "total": payload.total,
+    }
 
 
 @app.post("/api/worker/jobs/{job_id}/complete", dependencies=[Depends(require_worker)])
-def complete_job(job_id: str, payload: JobComplete, x_worker_id: str = Header(alias="X-Worker-ID")) -> dict[str, Any]:
+def complete_job(
+    job_id: str,
+    payload: JobComplete,
+    x_worker_id: str = Header(alias="X-Worker-ID"),
+) -> dict[str, Any]:
     with db() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
@@ -250,25 +308,50 @@ def complete_job(job_id: str, payload: JobComplete, x_worker_id: str = Header(al
         if row["worker_id"] != x_worker_id:
             raise HTTPException(status_code=403, detail="Job is assigned to another worker")
         if row["status"] == "cancel_requested":
-            conn.execute("UPDATE jobs SET status='cancelled',updated_at=? WHERE id=?", (now_iso(), job_id))
+            conn.execute(
+                "UPDATE jobs SET status='cancelled',updated_at=? WHERE id=?",
+                (now_iso(), job_id),
+            )
             return {"job_id": job_id, "status": "cancelled"}
+        if row["status"] not in ACTIVE_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot complete job in state {row['status']}",
+            )
         conn.execute(
-            "UPDATE jobs SET status='completed',progress_step=progress_total,output_path=?,output_url=?,updated_at=? WHERE id=?",
+            """UPDATE jobs SET status='completed',phase='completed',
+               progress_step=COALESCE(progress_total,progress_step),
+               output_path=?,output_url=?,updated_at=? WHERE id=?""",
             (payload.output_path, payload.output_url, now_iso(), job_id),
         )
     return {"job_id": job_id, "status": "completed", "output_path": payload.output_path}
 
 
 @app.post("/api/worker/jobs/{job_id}/fail", dependencies=[Depends(require_worker)])
-def fail_job(job_id: str, payload: JobFail, x_worker_id: str = Header(alias="X-Worker-ID")) -> dict[str, Any]:
+def fail_job(
+    job_id: str,
+    payload: JobFail,
+    x_worker_id: str = Header(alias="X-Worker-ID"),
+) -> dict[str, Any]:
     with db() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Job not found")
         if row["worker_id"] != x_worker_id:
             raise HTTPException(status_code=403, detail="Job is assigned to another worker")
+        if row["status"] == "cancel_requested":
+            conn.execute(
+                "UPDATE jobs SET status='cancelled',updated_at=? WHERE id=?",
+                (now_iso(), job_id),
+            )
+            return {"job_id": job_id, "status": "cancelled"}
+        if row["status"] not in ACTIVE_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot fail job in state {row['status']}",
+            )
         conn.execute(
-            "UPDATE jobs SET status='failed',error=?,updated_at=? WHERE id=?",
+            "UPDATE jobs SET status='failed',phase='failed',error=?,updated_at=? WHERE id=?",
             (payload.error, now_iso(), job_id),
         )
     return {"job_id": job_id, "status": "failed"}
